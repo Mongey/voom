@@ -43,7 +43,7 @@ final class RecordingSessionController {
             OverlayManager.shared.hideCameraPiPImmediate()
             activeCamera = nil
         }
-        let cam = CameraCapture()
+        let cam = CameraCapture(deviceID: appState.selectedCameraID)
         do {
             try await cam.startCapture()
             // Pre-add mic input now so session won't reconfigure (and flicker) when recording starts
@@ -148,7 +148,7 @@ final class RecordingSessionController {
             if let existing = activeCamera {
                 camera = existing
             } else {
-                let cam = CameraCapture()
+                let cam = CameraCapture(deviceID: appState.selectedCameraID)
                 do {
                     try await cam.startCapture()
                     camera = cam
@@ -237,7 +237,7 @@ final class RecordingSessionController {
         if let existing = activeCamera {
             camera = existing
         } else {
-            let cam = CameraCapture()
+            let cam = CameraCapture(deviceID: appState.selectedCameraID)
             do {
                 try await cam.startCapture()
                 camera = cam

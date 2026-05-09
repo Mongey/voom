@@ -8,6 +8,11 @@ final class AppState: RecordingStateProvider {
     var recordingState: RecordingState = .idle
     var isPanelVisible: Bool = false
     var isCameraEnabled: Bool = true
+    var selectedCameraID: String? = UserDefaults.standard.string(forKey: "SelectedCameraID") {
+        didSet {
+            UserDefaults.standard.set(selectedCameraID, forKey: "SelectedCameraID")
+        }
+    }
     var isMicEnabled: Bool = true
     var isSystemAudioEnabled: Bool = true
     var pipPosition: PiPPosition = .bottomRight

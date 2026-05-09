@@ -7,6 +7,7 @@ import VoomMeetings
 struct ControlPanelView: View {
     @Environment(AppState.self) private var appState
     @State private var session = RecordingSessionController.shared
+    @State private var availableCameraDevices: [AVCaptureDevice] = []
     @State private var isRecordHovered = false
     @State private var showSavePreset = false
     @State private var presetName = ""
@@ -37,6 +38,7 @@ struct ControlPanelView: View {
             .animation(.spring(response: 0.4, dampingFraction: 0.85), value: isRecordingActive)
             .animation(.spring(response: 0.3, dampingFraction: 0.85), value: appState.isCameraEnabled)
             .onAppear {
+                refreshCameraDevices()
                 if appState.isCameraEnabled {
                     Task { await session.startCameraPreview() }
                 }
@@ -222,6 +224,11 @@ struct ControlPanelView: View {
                     appState.isSystemAudioEnabled.toggle()
                 }
             }
+        }
+
+        if appState.isCameraEnabled || appState.recordingMode == .cameraOnly {
+            divider
+            cameraMenu
         }
 
         // PiP position (only if camera on and not cam-only mode)
@@ -453,5 +460,79 @@ struct ControlPanelView: View {
             return "Display \(display.displayID)"
         }
         return "Select..."
+    }
+
+    private var cameraLabel: String {
+        guard !availableCameraDevices.isEmpty else { return "No Camera" }
+        let selectedID = appState.selectedCameraID
+        let device = selectedID.flatMap { id in
+            availableCameraDevices.first { $0.uniqueID == id }
+        } ?? availableCameraDevices.first
+        return device?.localizedName ?? "Camera"
+    }
+
+    @ViewBuilder
+    private var cameraMenu: some View {
+        Menu {
+            Button("Refresh Cameras") {
+                refreshCameraDevices()
+            }
+
+            if !availableCameraDevices.isEmpty {
+                Divider()
+            }
+
+            ForEach(availableCameraDevices, id: \.uniqueID) { device in
+                Button {
+                    selectCamera(device)
+                } label: {
+                    if appState.selectedCameraID == device.uniqueID
+                        || (appState.selectedCameraID == nil && device.uniqueID == availableCameraDevices.first?.uniqueID) {
+                        Label(device.localizedName, systemImage: "checkmark")
+                    } else {
+                        Text(device.localizedName)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "video.fill")
+                    .font(.system(size: 11))
+                Text(cameraLabel)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 120)
+            }
+            .foregroundStyle(VoomTheme.textSecondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(VoomTheme.backgroundHover)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(VoomTheme.borderSubtle, lineWidth: 0.5)
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Camera")
+    }
+
+    private func refreshCameraDevices() {
+        availableCameraDevices = CameraCapture.availableVideoDevices()
+        if let selectedID = appState.selectedCameraID,
+           !availableCameraDevices.contains(where: { $0.uniqueID == selectedID }) {
+            appState.selectedCameraID = availableCameraDevices.first?.uniqueID
+        }
+    }
+
+    private func selectCamera(_ device: AVCaptureDevice) {
+        guard appState.selectedCameraID != device.uniqueID else { return }
+        appState.selectedCameraID = device.uniqueID
+        refreshCameraDevices()
+
+        guard appState.isCameraEnabled, appState.recordingMode != .cameraOnly else { return }
+        Task { await session.startCameraPreview() }
     }
 }
