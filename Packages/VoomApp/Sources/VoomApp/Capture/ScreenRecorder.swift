@@ -23,13 +23,14 @@ public actor ScreenRecorder {
     }
 
     public func startRecording(
-        display: SCDisplay,
+        display: SCDisplay?,
         cameraEnabled: Bool,
         micEnabled: Bool,
         systemAudioEnabled: Bool,
         pipPosition: PiPPosition,
         existingCamera: CameraCapture? = nil,
         cropRect: CGRect? = nil,
+        contentFilter: SCContentFilter? = nil,
         pipWindowNumber: Int? = nil,
         annotationWindowNumber: Int? = nil
     ) async throws {
@@ -43,47 +44,63 @@ public actor ScreenRecorder {
         let storage = RecordingStorage.shared
         let outputURL = await storage.newRecordingURL()
 
-        // Configure screen capture — exclude Voom's own windows EXCEPT the camera PiP
-        let shareableContent = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        let voomApp = shareableContent.applications.first { $0.bundleIdentifier == Bundle.main.bundleIdentifier }
         let filter: SCContentFilter
+        if let contentFilter {
+            // Window capture: the system window picker supplies a single-window filter.
+            filter = contentFilter
+        } else if let display {
+            // Configure screen capture — exclude Voom's own windows EXCEPT the camera PiP
+            let shareableContent = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            let voomApp = shareableContent.applications.first { $0.bundleIdentifier == Bundle.main.bundleIdentifier }
 
-        // Find the camera PiP and annotation windows to include them in the capture
-        var exceptWindows: [SCWindow] = []
-        if cameraEnabled, let pipWinNum = pipWindowNumber,
-           let pipSCWindow = shareableContent.windows.first(where: { $0.windowID == CGWindowID(pipWinNum) }) {
-            exceptWindows.append(pipSCWindow)
-        }
-        if let annotationWinNum = annotationWindowNumber,
-           let annotationSCWindow = shareableContent.windows.first(where: { $0.windowID == CGWindowID(annotationWinNum) }) {
-            exceptWindows.append(annotationSCWindow)
-        }
+            // Find the camera PiP and annotation windows to include them in the capture
+            var exceptWindows: [SCWindow] = []
+            if cameraEnabled, let pipWinNum = pipWindowNumber,
+               let pipSCWindow = shareableContent.windows.first(where: { $0.windowID == CGWindowID(pipWinNum) }) {
+                exceptWindows.append(pipSCWindow)
+            }
+            if let annotationWinNum = annotationWindowNumber,
+               let annotationSCWindow = shareableContent.windows.first(where: { $0.windowID == CGWindowID(annotationWinNum) }) {
+                exceptWindows.append(annotationSCWindow)
+            }
 
-        if let voomApp {
-            filter = SCContentFilter(display: display, excludingApplications: [voomApp], exceptingWindows: exceptWindows)
+            if let voomApp {
+                filter = SCContentFilter(display: display, excludingApplications: [voomApp], exceptingWindows: exceptWindows)
+            } else {
+                filter = SCContentFilter(display: display, excludingWindows: [])
+            }
         } else {
-            filter = SCContentFilter(display: display, excludingWindows: [])
+            throw CocoaError(.featureUnsupported)
         }
         let config = SCStreamConfiguration()
 
-        // Capture at native Retina resolution using scaleFactor
-        let scaleFactor: Int = await MainActor.run {
-            let screen = NSScreen.screens.first {
-                $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID == CGDirectDisplayID(display.displayID)
-            } ?? NSScreen.main
-            return Int(screen?.backingScaleFactor ?? 2)
-        }
+        if contentFilter != nil {
+            // Window capture sizes itself from the selected window's content rect.
+            let contentInfo = SCShareableContent.info(for: filter)
+            config.width = max(2, (Int(contentInfo.contentRect.width * CGFloat(contentInfo.pointPixelScale))) & ~1)
+            config.height = max(2, (Int(contentInfo.contentRect.height * CGFloat(contentInfo.pointPixelScale))) & ~1)
+        } else if let display {
+            // Capture at native Retina resolution using scaleFactor
+            let scaleFactor: Int = await MainActor.run {
+                let screen = NSScreen.screens.first {
+                    $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID == CGDirectDisplayID(display.displayID)
+                } ?? NSScreen.main
+                return Int(screen?.backingScaleFactor ?? 2)
+            }
 
-        // Region capture: use sourceRect and compute dimensions from crop
-        if let cropRect {
-            config.sourceRect = cropRect
-            let cropWidth = (Int(cropRect.width) * scaleFactor) & ~1
-            let cropHeight = (Int(cropRect.height) * scaleFactor) & ~1
-            config.width = cropWidth
-            config.height = cropHeight
+            // Region capture: use sourceRect and compute dimensions from crop
+            if let cropRect {
+                config.sourceRect = cropRect
+                let cropWidth = (Int(cropRect.width) * scaleFactor) & ~1
+                let cropHeight = (Int(cropRect.height) * scaleFactor) & ~1
+                config.width = cropWidth
+                config.height = cropHeight
+            } else {
+                config.width = (display.width * scaleFactor) & ~1
+                config.height = (display.height * scaleFactor) & ~1
+            }
         } else {
-            config.width = (display.width * scaleFactor) & ~1
-            config.height = (display.height * scaleFactor) & ~1
+            throw CocoaError(.featureUnsupported)
         }
 
         let finalWidth = config.width

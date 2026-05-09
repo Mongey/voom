@@ -15,8 +15,22 @@ public enum RecordingState: Equatable, Sendable {
 
 public enum RecordingMode: String, Codable, CaseIterable, Hashable, Sendable {
     case fullScreen
+    case window
     case region
     case cameraOnly
+
+    /// Window capture is a single-window SCStream that cannot include the separate
+    /// camera PiP window (the frame compositor was removed), so window mode records
+    /// the window alone with no camera overlay.
+    public var allowsCameraOverlay: Bool {
+        self != .cameraOnly && self != .window
+    }
+
+    /// Full-screen and region capture pick a display up front; window mode uses the
+    /// system window picker and camera-only needs no display.
+    public var needsDisplayPicker: Bool {
+        self == .fullScreen || self == .region
+    }
 }
 
 // MARK: - PiP Position

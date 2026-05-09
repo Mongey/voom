@@ -24,6 +24,10 @@ final class RecordingSessionController {
     private(set) var activeCamera: CameraCapture?
     private var durationTimer: Timer?
 
+    /// Single-window content filter chosen via the system window picker. Set by
+    /// ControlPanelView when the user picks a window; consumed by `.window` recordings.
+    var pendingWindowFilter: SCContentFilter?
+
     /// Set on any start/stop failure; ControlPanelView presents it as an alert.
     var errorMessage: String?
 
@@ -108,6 +112,17 @@ final class RecordingSessionController {
             return
         }
 
+        // Window mode requires a window chosen up front via the system picker.
+        var windowFilter: SCContentFilter?
+        if appState.recordingMode == .window {
+            guard let filter = pendingWindowFilter else {
+                appState.recordingState = .idle
+                errorMessage = "Choose a window (click the window icon) before recording."
+                return
+            }
+            windowFilter = filter
+        }
+
         // Region mode — show selector first
         if appState.recordingMode == .region {
             if let display = appState.selectedDisplay ?? appState.availableDisplays.first {
@@ -142,7 +157,7 @@ final class RecordingSessionController {
             return
         }
 
-        let cameraEnabled = appState.isCameraEnabled
+        let cameraEnabled = appState.isCameraEnabled && appState.recordingMode.allowsCameraOverlay
         var camera: CameraCapture?
         if cameraEnabled {
             if let existing = activeCamera {
@@ -215,13 +230,16 @@ final class RecordingSessionController {
                     pipPosition: pipPosition,
                     existingCamera: camera,
                     cropRect: cropRect,
+                    contentFilter: windowFilter,
                     pipWindowNumber: pipWinNum,
                     annotationWindowNumber: annotationWinNum
                 )
+                pendingWindowFilter = nil
                 appState.recordingState = .recording
                 appState.recordingDuration = 0
                 startDurationTimer()
             } catch {
+                pendingWindowFilter = nil
                 appState.recordingState = .idle
                 OverlayManager.shared.hideCameraPiP()
                 if let cam = activeCamera { await cam.stopCapture() }
