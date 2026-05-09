@@ -26,6 +26,7 @@ public actor CameraCapture {
     private var videoOutput: AVCaptureVideoDataOutput?
     private var audioEngine: AVAudioEngine?
     private let delegateHandler = CameraDelegateHandler()
+    private let deviceID: String?
 
     /// Access the capture session from any isolation context (no await needed).
     public nonisolated let sessionBox = CaptureSessionBox()
@@ -34,14 +35,20 @@ public actor CameraCapture {
         delegateHandler.latestPixelBuffer
     }
 
-    public init() {}
+    public init(deviceID: String? = nil) {
+        self.deviceID = deviceID
+    }
+
+    public nonisolated static func availableVideoDevices() -> [AVCaptureDevice] {
+        AVCaptureDevice.devices(for: .video)
+    }
 
     public func startCapture() async throws {
         let session = AVCaptureSession()
         session.beginConfiguration()
 
         // Camera input
-        guard let camera = AVCaptureDevice.default(for: .video) else {
+        guard let camera = selectedDevice(id: deviceID) else {
             throw CaptureError.noCameraAvailable
         }
 
@@ -79,6 +86,14 @@ public actor CameraCapture {
         session.startRunning()
         self.captureSession = session
         sessionBox.set(session)
+    }
+
+    private nonisolated func selectedDevice(id: String?) -> AVCaptureDevice? {
+        let devices = Self.availableVideoDevices()
+        if let id, let selected = devices.first(where: { $0.uniqueID == id }) {
+            return selected
+        }
+        return AVCaptureDevice.default(for: .video) ?? devices.first
     }
 
     /// Find the smallest format that supports at least the target resolution and frame rate.
