@@ -7,7 +7,7 @@ public final class FrameCompositor: @unchecked Sendable {
     private let ciContext: CIContext
     private let screenSize: CGSize
     private let pipPosition: PiPPosition
-    private let pipDiameter: CGFloat = 280
+    private let maxPipDiameter: CGFloat = 280
     private let pipMargin: CGFloat = 32
 
     public init(screenSize: CGSize, pipPosition: PiPPosition) {
@@ -31,6 +31,8 @@ public final class FrameCompositor: @unchecked Sendable {
         // Mirror camera horizontally (selfie mirror)
         let cameraImage = rawCamera.transformed(by: CGAffineTransform(scaleX: -1, y: 1)
             .translatedBy(x: -rawCamera.extent.width, y: 0))
+
+        let pipDiameter = min(maxPipDiameter, max(96, min(screenSize.width, screenSize.height) * 0.28))
 
         // Scale camera to PiP size
         let cameraExtent = cameraImage.extent
@@ -69,7 +71,7 @@ public final class FrameCompositor: @unchecked Sendable {
         }
 
         // Calculate position
-        let position = pipOrigin(in: screenSize)
+        let position = pipOrigin(in: screenSize, pipDiameter: pipDiameter)
 
         // Translate masked camera to position
         let translatedCamera = maskedCamera.transformed(by: CGAffineTransform(
@@ -97,16 +99,17 @@ public final class FrameCompositor: @unchecked Sendable {
         return output
     }
 
-    private func pipOrigin(in size: CGSize) -> CGPoint {
+    private func pipOrigin(in size: CGSize, pipDiameter: CGFloat) -> CGPoint {
+        let margin = min(pipMargin, max(12, min(size.width, size.height) * 0.05))
         switch pipPosition {
         case .bottomLeft:
-            return CGPoint(x: pipMargin, y: pipMargin)
+            return CGPoint(x: margin, y: margin)
         case .bottomRight:
-            return CGPoint(x: size.width - pipDiameter - pipMargin, y: pipMargin)
+            return CGPoint(x: size.width - pipDiameter - margin, y: margin)
         case .topLeft:
-            return CGPoint(x: pipMargin, y: size.height - pipDiameter - pipMargin)
+            return CGPoint(x: margin, y: size.height - pipDiameter - margin)
         case .topRight:
-            return CGPoint(x: size.width - pipDiameter - pipMargin, y: size.height - pipDiameter - pipMargin)
+            return CGPoint(x: size.width - pipDiameter - margin, y: size.height - pipDiameter - margin)
         }
     }
 }

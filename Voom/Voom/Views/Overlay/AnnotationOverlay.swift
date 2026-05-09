@@ -13,9 +13,9 @@ final class AnnotationPanel {
         get { hostingView?.rootView.viewModel.shapes ?? [] }
     }
 
-    func show(on screen: NSScreen) {
+    func show(on screen: NSScreen, onDismiss: @escaping @MainActor () -> Void) {
         let viewModel = AnnotationViewModel()
-        let view = AnnotationOverlayView(viewModel: viewModel)
+        let view = AnnotationOverlayView(viewModel: viewModel, onDismiss: onDismiss)
         let hosting = NSHostingView(rootView: view)
 
         let panel = NSPanel(
@@ -87,6 +87,7 @@ final class AnnotationViewModel {
 
 struct AnnotationOverlayView: View {
     @State var viewModel: AnnotationViewModel
+    let onDismiss: @MainActor () -> Void
 
     private let presetColors: [Color] = [
         .red, .orange, .yellow, .green, .blue, .purple, .white, .black
@@ -126,7 +127,7 @@ struct AnnotationOverlayView: View {
 
             // Toolbar
             VStack {
-                AnnotationToolbar(viewModel: viewModel, presetColors: presetColors)
+                AnnotationToolbar(viewModel: viewModel, presetColors: presetColors, onDismiss: onDismiss)
                     .padding(.top, 20)
                 Spacer()
             }

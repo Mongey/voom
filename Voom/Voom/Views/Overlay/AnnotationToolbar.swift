@@ -4,6 +4,7 @@ import VoomCore
 struct AnnotationToolbar: View {
     @Bindable var viewModel: AnnotationViewModel
     let presetColors: [Color]
+    let onDismiss: @MainActor () -> Void
 
     private let toolIcons: [(AnnotationTool, String)] = [
         (.freehand, "pencil.tip"),
@@ -73,6 +74,22 @@ struct AnnotationToolbar: View {
             }
             .buttonStyle(.plain)
             .disabled(viewModel.shapes.isEmpty)
+
+            Divider()
+                .frame(height: 20)
+                .overlay(VoomTheme.borderSubtle)
+
+            // Exit drawing mode
+            Button {
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(VoomTheme.textSecondary)
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .help("Exit drawing")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)

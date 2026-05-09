@@ -5,6 +5,8 @@ import FluidAudio
 
 private let logger = Logger(subsystem: "com.voom.app", category: "Transcription")
 
+extension AsrManager: @retroactive @unchecked Sendable {}
+
 public struct VoomTranscriptSegment: Sendable {
     public let startTime: TimeInterval
     public let endTime: TimeInterval
@@ -20,7 +22,7 @@ public struct VoomTranscriptSegment: Sendable {
 public actor TranscriptionService {
     public static let shared = TranscriptionService()
 
-    private nonisolated(unsafe) var asrManager: AsrManager?
+    private var asrManager: AsrManager?
     private var isModelLoaded = false
 
     public func loadModel() async throws {

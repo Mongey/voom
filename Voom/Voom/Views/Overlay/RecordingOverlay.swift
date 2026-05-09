@@ -146,24 +146,40 @@ final class OverlayManager {
     private var cameraPanel: NSPanel?
     private var currentPipPosition: PiPPosition = .bottomRight
     private var currentScreen: NSScreen?
+    private var currentWindowFrame: CGRect?
+    private var currentPipSize: CGFloat = 240
     private var annotationPanel: AnnotationPanel?
 
     // MARK: - Camera PiP
 
     /// Show camera PiP overlay using an externally-managed session.
     /// The caller owns the session lifecycle — OverlayManager only displays it.
-    func showCameraPiP(session: AVCaptureSession, display: SCDisplay?, pipPosition: PiPPosition) {
-        let targetScreen = screenFor(display: display) ?? NSScreen.main
-        // If already showing on the correct screen, skip
-        if cameraPanel != nil && currentScreen == targetScreen { return }
-        // If showing on wrong screen, tear down and recreate
-        if cameraPanel != nil { hideCameraPiPImmediate() }
+    func showCameraPiP(
+        session: AVCaptureSession,
+        display: SCDisplay?,
+        pipPosition: PiPPosition,
+        constrainedTo windowFrame: CGRect? = nil
+    ) {
+        let targetScreen = screenFor(frame: windowFrame) ?? screenFor(display: display) ?? NSScreen.main
+        let size = cameraPiPSize(constrainedTo: windowFrame)
+
+        if let panel = cameraPanel, currentScreen == targetScreen, abs(currentPipSize - size) < 0.5 {
+            currentPipPosition = pipPosition
+            currentWindowFrame = windowFrame
+            currentPipSize = size
+            positionCameraPanel(panel, at: pipPosition, animated: true)
+            return
+        }
+
+        if cameraPanel != nil {
+            hideCameraPiPImmediate()
+        }
 
         currentPipPosition = pipPosition
         currentScreen = targetScreen
+        currentWindowFrame = windowFrame
+        currentPipSize = size
 
-        let size: CGFloat = 240
-        let margin: CGFloat = 32
         let cornerRadius: CGFloat = size / 2
         let borderWidth: CGFloat = 1.5
         let outerPad: CGFloat = 40 // generous room for layered shadows
@@ -239,12 +255,7 @@ final class OverlayManager {
 
         panel.contentView = outerContainer
 
-        if let screen = currentScreen {
-            // Position accounts for outer padding
-            let baseOrigin = cameraPiPOrigin(screen: screen, size: size, margin: margin, position: pipPosition)
-            let adjustedOrigin = NSPoint(x: baseOrigin.x - outerPad, y: baseOrigin.y - outerPad)
-            panel.setFrameOrigin(adjustedOrigin)
-        }
+        positionCameraPanel(panel, at: pipPosition, animated: false)
 
         // Smooth fade-in
         panel.alphaValue = 0
@@ -263,6 +274,8 @@ final class OverlayManager {
         guard let panel = cameraPanel else { return }
         cameraPanel = nil
         currentScreen = nil
+        currentWindowFrame = nil
+        currentPipSize = 240
 
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.25
@@ -280,6 +293,8 @@ final class OverlayManager {
         guard let panel = cameraPanel else { return }
         cameraPanel = nil
         currentScreen = nil
+        currentWindowFrame = nil
+        currentPipSize = 240
         panel.close()
     }
 
@@ -290,28 +305,21 @@ final class OverlayManager {
 
     /// Animate the camera PiP to a new corner position without tearing it down.
     func moveCameraPiP(to position: PiPPosition) {
-        guard let panel = cameraPanel, let screen = currentScreen else { return }
+        guard let panel = cameraPanel else { return }
         currentPipPosition = position
-        let size: CGFloat = 240
-        let margin: CGFloat = 32
-        let outerPad: CGFloat = 40
-        let baseOrigin = cameraPiPOrigin(screen: screen, size: size, margin: margin, position: position)
-        let adjustedOrigin = NSPoint(x: baseOrigin.x - outerPad, y: baseOrigin.y - outerPad)
-
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.35
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            panel.animator().setFrameOrigin(adjustedOrigin)
-        }
+        positionCameraPanel(panel, at: position, animated: true)
     }
 
     // MARK: - Annotation Overlay
 
-    func showAnnotationOverlay() {
+    func showAnnotationOverlay(onDismiss: @escaping @MainActor () -> Void = {}) {
         guard annotationPanel == nil else { return }
         let panel = AnnotationPanel()
         let screen = currentScreen ?? NSScreen.main ?? NSScreen.screens[0]
-        panel.show(on: screen)
+        panel.show(on: screen) { [weak self] in
+            onDismiss()
+            self?.hideAnnotationOverlay()
+        }
         self.annotationPanel = panel
     }
 
@@ -329,6 +337,13 @@ final class OverlayManager {
         return NSScreen.screens.first {
             $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID == CGDirectDisplayID(display.displayID)
         } ?? NSScreen.main
+    }
+
+    private func screenFor(frame: CGRect?) -> NSScreen? {
+        guard let frame else { return nil }
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        return NSScreen.screens.first { $0.frame.contains(center) }
+            ?? NSScreen.screens.first { $0.frame.intersects(frame) }
     }
 
     private func makePanel(contentRect: NSRect) -> NSPanel {
@@ -349,16 +364,57 @@ final class OverlayManager {
         return panel
     }
 
-    private func cameraPiPOrigin(screen: NSScreen, size: CGFloat, margin: CGFloat, position: PiPPosition) -> NSPoint {
+    private func positionCameraPanel(_ panel: NSPanel, at position: PiPPosition, animated: Bool) {
+        guard let screen = currentScreen else { return }
+
+        let margin: CGFloat = 32
+        let outerPad: CGFloat = 40
+        let containerFrame = currentWindowFrame ?? screen.frame
+        let baseOrigin = cameraPiPOrigin(
+            containerFrame: containerFrame,
+            size: currentPipSize,
+            margin: margin,
+            position: position
+        )
+        let adjustedOrigin = NSPoint(x: baseOrigin.x - outerPad, y: baseOrigin.y - outerPad)
+
+        guard animated else {
+            panel.setFrameOrigin(adjustedOrigin)
+            return
+        }
+
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.35
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            panel.animator().setFrameOrigin(adjustedOrigin)
+        }
+    }
+
+    private func cameraPiPSize(constrainedTo frame: CGRect?) -> CGFloat {
+        guard let frame, frame.width > 0, frame.height > 0 else { return 240 }
+        let shortestSide = min(frame.width, frame.height)
+        let preferredSize = max(96, shortestSide * 0.28)
+        let fittingSize = max(48, shortestSide - 32)
+        return min(240, preferredSize, fittingSize)
+    }
+
+    private func cameraPiPOrigin(containerFrame: CGRect, size: CGFloat, margin: CGFloat, position: PiPPosition) -> NSPoint {
+        let horizontalInset = max(0, min(margin, (containerFrame.width - size) / 2))
+        let verticalInset = max(0, min(margin, (containerFrame.height - size) / 2))
+        let left = containerFrame.minX + horizontalInset
+        let right = max(left, containerFrame.maxX - size - horizontalInset)
+        let bottom = containerFrame.minY + verticalInset
+        let top = max(bottom, containerFrame.maxY - size - verticalInset)
+
         switch position {
         case .bottomLeft:
-            return NSPoint(x: screen.frame.minX + margin, y: screen.frame.minY + margin)
+            return NSPoint(x: left, y: bottom)
         case .bottomRight:
-            return NSPoint(x: screen.frame.maxX - size - margin, y: screen.frame.minY + margin)
+            return NSPoint(x: right, y: bottom)
         case .topLeft:
-            return NSPoint(x: screen.frame.minX + margin, y: screen.frame.maxY - size - margin)
+            return NSPoint(x: left, y: top)
         case .topRight:
-            return NSPoint(x: screen.frame.maxX - size - margin, y: screen.frame.maxY - size - margin)
+            return NSPoint(x: right, y: top)
         }
     }
 }

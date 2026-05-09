@@ -4,6 +4,8 @@ import FluidAudio
 
 private let logger = Logger(subsystem: "com.voom.app", category: "SpeakerDiarization")
 
+extension OfflineDiarizerManager: @retroactive @unchecked Sendable {}
+
 public struct SpeakerSegment: Sendable {
     public let speaker: String
     public let startTime: TimeInterval
@@ -14,9 +16,9 @@ public actor SpeakerDiarizationService {
     public static let shared = SpeakerDiarizationService()
     private init() {}
 
-    private nonisolated(unsafe) var mixedManager: OfflineDiarizerManager?
-    private nonisolated(unsafe) var remoteManager: OfflineDiarizerManager?
-    private nonisolated(unsafe) var localManager: OfflineDiarizerManager?
+    private var mixedManager: OfflineDiarizerManager?
+    private var remoteManager: OfflineDiarizerManager?
+    private var localManager: OfflineDiarizerManager?
 
     /// Prepare diarization models with meeting-optimized config for mixed audio fallback.
     public func prepareModels() async throws {

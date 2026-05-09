@@ -80,9 +80,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func requestPermissions() {
-        // Screen recording
-        CGRequestScreenCaptureAccess()
-
         // Camera
         AVCaptureDevice.requestAccess(for: .video) { _ in }
 
@@ -149,11 +146,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quitItem.target = self
         menu.addItem(quitItem)
 
-        statusItem?.menu = menu
-        statusItem?.button?.performClick(nil)
-        // Clear menu so left-click goes back to action-based handling
-        DispatchQueue.main.async { [weak self] in
-            self?.statusItem?.menu = nil
+        if let button = statusItem?.button {
+            let menuOrigin = NSPoint(x: 0, y: button.bounds.height + 4)
+            menu.popUp(positioning: nil, at: menuOrigin, in: button)
         }
     }
 

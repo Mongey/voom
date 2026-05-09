@@ -37,7 +37,7 @@ final class CameraPreviewNSView: NSView {
     }
 }
 
-@Observable
+@MainActor @Observable
 final class CameraPreviewManager {
     private var captureSession: AVCaptureSession?
     var isRunning = false

@@ -122,6 +122,14 @@ final class ControlPanelManager {
         }
     }
 
+    func lowerForSystemPicker() {
+        panel?.level = .floating
+    }
+
+    func restoreAfterSystemPicker() {
+        panel?.level = .floating
+    }
+
     // MARK: - Private
 
     /// Auto-select the SCDisplay matching the given NSScreen.
@@ -181,7 +189,7 @@ final class ControlPanelManager {
             defer: false
         )
         panel.isFloatingPanel = true
-        panel.level = .screenSaver
+        panel.level = .floating
         panel.isMovableByWindowBackground = true
         panel.hasShadow = false
         panel.isOpaque = false

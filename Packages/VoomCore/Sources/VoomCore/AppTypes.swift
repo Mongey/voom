@@ -15,6 +15,7 @@ public enum RecordingState: Equatable, Sendable {
 
 public enum RecordingMode: String, Codable, CaseIterable, Hashable, Sendable {
     case fullScreen
+    case window
     case region
     case cameraOnly
 }

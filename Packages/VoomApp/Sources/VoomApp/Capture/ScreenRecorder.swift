@@ -23,13 +23,14 @@ public actor ScreenRecorder {
     }
 
     public func startRecording(
-        display: SCDisplay,
+        display: SCDisplay?,
         cameraEnabled: Bool,
         micEnabled: Bool,
         systemAudioEnabled: Bool,
         pipPosition: PiPPosition,
         existingCamera: CameraCapture? = nil,
         cropRect: CGRect? = nil,
+        contentFilter: SCContentFilter? = nil,
         pipWindowNumber: Int? = nil,
         annotationWindowNumber: Int? = nil
     ) async throws {
@@ -43,47 +44,40 @@ public actor ScreenRecorder {
         let storage = RecordingStorage.shared
         let outputURL = await storage.newRecordingURL()
 
-        // Configure screen capture — exclude Voom's own windows EXCEPT the camera PiP
-        let shareableContent = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        let voomApp = shareableContent.applications.first { $0.bundleIdentifier == Bundle.main.bundleIdentifier }
         let filter: SCContentFilter
-
-        // Find the camera PiP and annotation windows to include them in the capture
-        var exceptWindows: [SCWindow] = []
-        if cameraEnabled, let pipWinNum = pipWindowNumber,
-           let pipSCWindow = shareableContent.windows.first(where: { $0.windowID == CGWindowID(pipWinNum) }) {
-            exceptWindows.append(pipSCWindow)
-        }
-        if let annotationWinNum = annotationWindowNumber,
-           let annotationSCWindow = shareableContent.windows.first(where: { $0.windowID == CGWindowID(annotationWinNum) }) {
-            exceptWindows.append(annotationSCWindow)
-        }
-
-        if let voomApp {
-            filter = SCContentFilter(display: display, excludingApplications: [voomApp], exceptingWindows: exceptWindows)
+        if let contentFilter {
+            filter = contentFilter
+        } else if let display {
+            filter = try await makeDisplayFilter(
+                display: display,
+                cameraEnabled: cameraEnabled,
+                pipWindowNumber: pipWindowNumber,
+                annotationWindowNumber: annotationWindowNumber
+            )
         } else {
-            filter = SCContentFilter(display: display, excludingWindows: [])
+            throw CocoaError(.featureUnsupported)
         }
         let config = SCStreamConfiguration()
 
-        // Capture at native Retina resolution using scaleFactor
-        let scaleFactor: Int = await MainActor.run {
-            let screen = NSScreen.screens.first {
-                $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID == CGDirectDisplayID(display.displayID)
-            } ?? NSScreen.main
-            return Int(screen?.backingScaleFactor ?? 2)
-        }
-
-        // Region capture: use sourceRect and compute dimensions from crop
-        if let cropRect {
+        // Region capture: use sourceRect and compute dimensions from crop.
+        // Native picker captures size themselves from the selected window filter.
+        if let cropRect, contentFilter == nil, let display {
+            let scaleFactor = await scaleFactor(for: display)
             config.sourceRect = cropRect
             let cropWidth = (Int(cropRect.width) * scaleFactor) & ~1
             let cropHeight = (Int(cropRect.height) * scaleFactor) & ~1
             config.width = cropWidth
             config.height = cropHeight
-        } else {
+        } else if contentFilter != nil {
+            let contentInfo = SCShareableContent.info(for: filter)
+            config.width = max(2, (Int(contentInfo.contentRect.width * CGFloat(contentInfo.pointPixelScale))) & ~1)
+            config.height = max(2, (Int(contentInfo.contentRect.height * CGFloat(contentInfo.pointPixelScale))) & ~1)
+        } else if let display {
+            let scaleFactor = await scaleFactor(for: display)
             config.width = (display.width * scaleFactor) & ~1
             config.height = (display.height * scaleFactor) & ~1
+        } else {
+            throw CocoaError(.featureUnsupported)
         }
 
         let finalWidth = config.width
@@ -120,9 +114,20 @@ public actor ScreenRecorder {
         )
         self.videoWriter = writer
 
+        let compositor: FrameCompositor? = if contentFilter != nil && cameraEnabled {
+            FrameCompositor(
+                screenSize: CGSize(width: finalWidth, height: finalHeight),
+                pipPosition: pipPosition
+            )
+        } else {
+            nil
+        }
+
         // Create stream output handler
         let output = StreamOutput(
-            videoWriter: writer
+            videoWriter: writer,
+            cameraCapture: cameraCapture,
+            compositor: compositor
         )
 
         // Set up mic capture if enabled
@@ -164,6 +169,42 @@ public actor ScreenRecorder {
         await MainActor.run {
             self.stateProvider.currentRecordingURL = outputURL
         }
+    }
+
+    private func scaleFactor(for display: SCDisplay) async -> Int {
+        await MainActor.run {
+            let screen = NSScreen.screens.first {
+                $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID == CGDirectDisplayID(display.displayID)
+            } ?? NSScreen.main
+            return Int(screen?.backingScaleFactor ?? 2)
+        }
+    }
+
+    private func makeDisplayFilter(
+        display: SCDisplay,
+        cameraEnabled: Bool,
+        pipWindowNumber: Int?,
+        annotationWindowNumber: Int?
+    ) async throws -> SCContentFilter {
+        // Configure screen capture — exclude Voom's own windows EXCEPT the camera PiP.
+        let shareableContent = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        let voomApp = shareableContent.applications.first { $0.bundleIdentifier == Bundle.main.bundleIdentifier }
+
+        // Find the camera PiP and annotation windows to include them in the capture.
+        var exceptWindows: [SCWindow] = []
+        if cameraEnabled, let pipWinNum = pipWindowNumber,
+           let pipSCWindow = shareableContent.windows.first(where: { $0.windowID == CGWindowID(pipWinNum) }) {
+            exceptWindows.append(pipSCWindow)
+        }
+        if let annotationWinNum = annotationWindowNumber,
+           let annotationSCWindow = shareableContent.windows.first(where: { $0.windowID == CGWindowID(annotationWinNum) }) {
+            exceptWindows.append(annotationSCWindow)
+        }
+
+        if let voomApp {
+            return SCContentFilter(display: display, excludingApplications: [voomApp], exceptingWindows: exceptWindows)
+        }
+        return SCContentFilter(display: display, excludingWindows: [])
     }
 
     public func stopRecording() async -> UUID? {
@@ -323,6 +364,8 @@ public final class MicTimeAdjuster: @unchecked Sendable {
 
 public final class StreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     private let videoWriter: VideoWriter
+    private let cameraCapture: CameraCapture?
+    private let compositor: FrameCompositor?
     private let lock = NSLock()
 
     // Separate clock tracking for screen and audio
@@ -355,8 +398,14 @@ public final class StreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         }
     }
 
-    public init(videoWriter: VideoWriter) {
+    public init(
+        videoWriter: VideoWriter,
+        cameraCapture: CameraCapture? = nil,
+        compositor: FrameCompositor? = nil
+    ) {
         self.videoWriter = videoWriter
+        self.cameraCapture = cameraCapture
+        self.compositor = compositor
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -421,7 +470,11 @@ public final class StreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         lastWriteTime = adjustedTime
         lock.unlock()
 
-        videoWriter.appendPixelBuffer(pixelBuffer, at: adjustedTime)
+        let outputBuffer = compositor?.composite(
+            screenBuffer: pixelBuffer,
+            cameraBuffer: cameraCapture?.latestPixelBuffer
+        ) ?? pixelBuffer
+        videoWriter.appendPixelBuffer(outputBuffer, at: adjustedTime)
     }
 
     private func handleSystemAudioSample(_ sampleBuffer: CMSampleBuffer, adjustedTime: CMTime) {
@@ -468,7 +521,11 @@ public final class StreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(lastBuffer) else { lock.unlock(); return }
         let finalTime = CMTimeAdd(lastWriteTime, CMTime(value: 1, timescale: 60))
         lock.unlock()
-        videoWriter.appendPixelBuffer(pixelBuffer, at: finalTime)
+        let outputBuffer = compositor?.composite(
+            screenBuffer: pixelBuffer,
+            cameraBuffer: cameraCapture?.latestPixelBuffer
+        ) ?? pixelBuffer
+        videoWriter.appendPixelBuffer(outputBuffer, at: finalTime)
     }
 
     private func retimeSampleBuffer(_ buffer: CMSampleBuffer, to time: CMTime) -> CMSampleBuffer? {

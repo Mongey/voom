@@ -3,7 +3,15 @@ import AVFoundation
 import VoomCore
 import VoomApp
 import VoomMeetings
+import OSLog
 @preconcurrency import ScreenCaptureKit
+
+private let windowPickerLogger = Logger(
+    subsystem: Bundle.main.bundleIdentifier ?? "com.voom.app",
+    category: "WindowPicker"
+)
+
+extension SCContentFilter: @retroactive @unchecked Sendable {}
 
 struct ControlPanelView: View {
     @Environment(AppState.self) private var appState
@@ -12,8 +20,11 @@ struct ControlPanelView: View {
     @State private var meetingRecorder: MeetingRecorder?
     @State private var activeCamera: CameraCapture?
     @State private var availableCameraDevices: [AVCaptureDevice] = []
+    @State private var nativeWindowSelection: NativeWindowSelection?
     @State private var durationTimer: Timer?
     @State private var errorMessage: String?
+    @State private var errorRecoveryAction: RecordingErrorRecoveryAction?
+    @State private var isWindowPickerActive = false
     @State private var isRecordHovered = false
     @State private var showSavePreset = false
     @State private var presetName = ""
@@ -24,6 +35,16 @@ struct ControlPanelView: View {
 
     private var isRecordingActive: Bool {
         appState.recordingState == .recording || appState.recordingState == .paused
+    }
+
+    private var recordingErrorIsPresented: Binding<Bool> {
+        Binding(
+            get: { errorMessage != nil },
+            set: { isPresented in
+                guard !isPresented else { return }
+                clearRecordingError()
+            }
+        )
     }
 
     var body: some View {
@@ -45,18 +66,30 @@ struct ControlPanelView: View {
             .animation(.spring(response: 0.3, dampingFraction: 0.85), value: appState.isCameraEnabled)
             .onAppear {
                 refreshCameraDevices()
-                if appState.isCameraEnabled {
+                if appState.isCameraEnabled && appState.recordingMode.allowsCameraOverlay {
                     Task { await startCameraPreview() }
                 }
             }
             .onDisappear {
                 stopCameraPreview()
+                clearNativeWindowSelection()
             }
             .onChange(of: appState.isCameraEnabled) { _, enabled in
-                if enabled {
+                if enabled && appState.recordingMode.allowsCameraOverlay {
                     Task { await startCameraPreview() }
                 } else {
                     stopCameraPreview()
+                }
+            }
+            .onChange(of: appState.recordingMode) { _, mode in
+                if mode != .window {
+                    clearNativeWindowSelection()
+                }
+                if !mode.allowsCameraOverlay {
+                    appState.isCameraEnabled = false
+                    stopCameraPreview()
+                } else if appState.isCameraEnabled {
+                    Task { await startCameraPreview() }
                 }
             }
             .onChange(of: appState.pipPosition) { _, newPosition in
@@ -100,25 +133,22 @@ struct ControlPanelView: View {
                 }
             }
             .alert("Save Preset", isPresented: $showSavePreset) {
-                TextField("Preset name", text: $presetName)
-                Button("Save") {
-                    guard !presetName.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-                    let preset = RecordingPreset(
-                        name: presetName.trimmingCharacters(in: .whitespaces),
-                        recordingMode: appState.recordingMode,
-                        isCameraEnabled: appState.isCameraEnabled,
-                        isMicEnabled: appState.isMicEnabled,
-                        isSystemAudioEnabled: appState.isSystemAudioEnabled,
-                        pipPosition: appState.pipPosition
-                    )
-                    PresetStore.shared.add(preset)
-                    presetName = ""
+                savePresetAlertActions
+            } message: {
+                savePresetAlertMessage
+            }
+            .alert("Recording Error", isPresented: recordingErrorIsPresented) {
+                if errorRecoveryAction == .screenCaptureSettings {
+                    Button("Open Settings") {
+                        openScreenCaptureSettings()
+                        clearRecordingError()
+                    }
                 }
-                Button("Cancel", role: .cancel) {
-                    presetName = ""
+                Button("OK", role: .cancel) {
+                    clearRecordingError()
                 }
             } message: {
-                Text("Enter a name for this recording configuration.")
+                Text(errorMessage ?? "Unknown recording error.")
             }
     }
 
@@ -156,7 +186,7 @@ struct ControlPanelView: View {
             ForEach(presetStore.presets) { preset in
                 Button(preset.name) {
                     appState.recordingMode = preset.recordingMode
-                    appState.isCameraEnabled = preset.isCameraEnabled
+                    appState.isCameraEnabled = preset.recordingMode.allowsCameraOverlay && preset.isCameraEnabled
                     appState.isMicEnabled = preset.isMicEnabled
                     appState.isSystemAudioEnabled = preset.isSystemAudioEnabled
                     appState.pipPosition = preset.pipPosition
@@ -199,7 +229,7 @@ struct ControlPanelView: View {
 
         // Toggle buttons
         HStack(spacing: 2) {
-            if appState.recordingMode != .cameraOnly {
+            if appState.recordingMode.allowsCameraOverlay {
                 toggleButton(icon: "camera.fill", isOn: appState.isCameraEnabled) {
                     appState.isCameraEnabled.toggle()
                 }
@@ -220,7 +250,7 @@ struct ControlPanelView: View {
         }
 
         // PiP position (only if camera on and not cam-only mode)
-        if appState.isCameraEnabled && appState.recordingMode != .cameraOnly {
+        if appState.isCameraEnabled && appState.recordingMode.allowsCameraOverlay {
             divider
 
             Menu {
@@ -249,7 +279,7 @@ struct ControlPanelView: View {
         }
 
         // Display selector (hidden for cam-only)
-        if appState.recordingMode != .cameraOnly {
+        if appState.recordingMode.needsDisplayPicker {
             divider
 
             Button {
@@ -300,7 +330,7 @@ struct ControlPanelView: View {
         .opacity(isRecordHovered ? 0.85 : 1.0)
         .animation(.easeOut(duration: 0.1), value: isRecordHovered)
         .onHover { isRecordHovered = $0 }
-        .disabled(appState.recordingState == .preparing)
+        .disabled(appState.recordingState == .preparing || isWindowPickerActive)
     }
 
     // MARK: - Mode Picker
@@ -309,6 +339,7 @@ struct ControlPanelView: View {
     private var modePicker: some View {
         HStack(spacing: 2) {
             modeButton(icon: "display", mode: .fullScreen)
+            modeButton(icon: "macwindow", mode: .window)
             modeButton(icon: "rectangle.dashed", mode: .region)
             modeButton(icon: "camera.fill", mode: .cameraOnly)
         }
@@ -317,7 +348,11 @@ struct ControlPanelView: View {
     @ViewBuilder
     private func modeButton(icon: String, mode: RecordingMode) -> some View {
         Button {
-            appState.recordingMode = mode
+            if mode == .window {
+                Task { await selectWindowMode() }
+            } else {
+                appState.recordingMode = mode
+            }
         } label: {
             Image(systemName: icon)
                 .font(.system(size: 11))
@@ -331,6 +366,7 @@ struct ControlPanelView: View {
                 )
         }
         .buttonStyle(.plain)
+        .disabled(isWindowPickerActive)
     }
 
     // MARK: - Recording Content
@@ -375,7 +411,9 @@ struct ControlPanelView: View {
             toggleButton(icon: "pencil.tip", isOn: appState.isAnnotating) {
                 appState.isAnnotating.toggle()
                 if appState.isAnnotating {
-                    OverlayManager.shared.showAnnotationOverlay()
+                    OverlayManager.shared.showAnnotationOverlay {
+                        appState.isAnnotating = false
+                    }
                 } else {
                     OverlayManager.shared.hideAnnotationOverlay()
                 }
@@ -411,6 +449,21 @@ struct ControlPanelView: View {
     }
 
     @ViewBuilder
+    private var savePresetAlertActions: some View {
+        TextField("Preset name", text: $presetName)
+        Button("Save") {
+            saveCurrentPreset()
+        }
+        Button("Cancel", role: .cancel) {
+            presetName = ""
+        }
+    }
+
+    private var savePresetAlertMessage: some View {
+        Text("Enter a name for this recording configuration.")
+    }
+
+    @ViewBuilder
     private func iconButton(icon: String, dimmed: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
@@ -441,6 +494,9 @@ struct ControlPanelView: View {
     }
 
     private var displayLabel: String {
+        if appState.recordingMode == .window {
+            return "Window..."
+        }
         if let display = appState.selectedDisplay {
             if let index = appState.availableDisplays.firstIndex(where: { $0.displayID == display.displayID }) {
                 return "Display \(index + 1)"
@@ -526,7 +582,8 @@ struct ControlPanelView: View {
                 OverlayManager.shared.showCameraPiP(
                     session: session,
                     display: appState.selectedDisplay,
-                    pipPosition: appState.pipPosition
+                    pipPosition: appState.pipPosition,
+                    constrainedTo: nativeWindowSelection?.windowFrame
                 )
             }
         } catch {
@@ -555,8 +612,24 @@ struct ControlPanelView: View {
         appState.selectedCameraID = device.uniqueID
         refreshCameraDevices()
 
-        guard appState.isCameraEnabled, appState.recordingMode != .cameraOnly else { return }
+        guard appState.isCameraEnabled, appState.recordingMode.allowsCameraOverlay else { return }
         Task { await startCameraPreview() }
+    }
+
+    private func saveCurrentPreset() {
+        let trimmedName = presetName.trimmingCharacters(in: .whitespaces)
+        guard !trimmedName.isEmpty else { return }
+
+        let preset = RecordingPreset(
+            name: trimmedName,
+            recordingMode: appState.recordingMode,
+            isCameraEnabled: appState.isCameraEnabled,
+            isMicEnabled: appState.isMicEnabled,
+            isSystemAudioEnabled: appState.isSystemAudioEnabled,
+            pipPosition: appState.pipPosition
+        )
+        PresetStore.shared.add(preset)
+        presetName = ""
     }
 
     // MARK: - Actions
@@ -589,14 +662,67 @@ struct ControlPanelView: View {
         await startRecording(skipCountdown: true)
     }
 
+    private func selectWindowMode() async {
+        guard !isWindowPickerActive else { return }
+
+        let previousMode = appState.recordingMode
+        windowPickerLogger.info("Window mode selected; previousMode=\(String(describing: previousMode), privacy: .public)")
+        errorMessage = nil
+        errorRecoveryAction = nil
+        isWindowPickerActive = true
+        appState.recordingMode = .window
+        clearNativeWindowSelection()
+
+        let previousActivationPolicy = NSApp.activationPolicy()
+        windowPickerLogger.info("Preparing native picker; activationPolicy=\(String(describing: previousActivationPolicy), privacy: .public)")
+        NSApp.setActivationPolicy(.regular)
+        ControlPanelManager.shared.lowerForSystemPicker()
+
+        defer {
+            ControlPanelManager.shared.restoreAfterSystemPicker()
+            NSApp.setActivationPolicy(previousActivationPolicy)
+            windowPickerLogger.info("Native picker flow ended; restored activationPolicy=\(String(describing: previousActivationPolicy), privacy: .public)")
+            isWindowPickerActive = false
+        }
+
+        do {
+            guard let selection = try await NativeWindowPicker.shared.pickWindow(
+                excludedWindowIDs: currentVoomWindowIDs()
+            ) else {
+                windowPickerLogger.info("Native picker returned no selection")
+                if previousMode != .window {
+                    appState.recordingMode = previousMode
+                }
+                return
+            }
+            windowPickerLogger.info("Native picker returned a window filter")
+            nativeWindowSelection = selection
+            moveCameraPiPIntoSelectedWindow(selection)
+        } catch {
+            windowPickerLogger.error("Native picker failed: \(error.localizedDescription, privacy: .public)")
+            if previousMode != .window {
+                appState.recordingMode = previousMode
+            }
+            showWindowPickerError(error)
+        }
+    }
+
     private func startRecording(skipCountdown: Bool = false) async {
         errorMessage = nil
+        errorRecoveryAction = nil
         appState.recordingState = .preparing
 
         // Camera-only mode
         if appState.recordingMode == .cameraOnly {
             await startCameraOnlyRecording()
             return
+        }
+
+        if appState.recordingMode != .window {
+            guard requestScreenCaptureAccessIfNeeded() else {
+                appState.recordingState = .idle
+                return
+            }
         }
 
         // Region mode — show selector first
@@ -613,7 +739,14 @@ struct ControlPanelView: View {
             }
         }
 
-        if appState.availableDisplays.isEmpty {
+        let selectedWindowSelection = nativeWindowSelection
+        if appState.recordingMode == .window, selectedWindowSelection == nil {
+            appState.recordingState = .idle
+            errorMessage = "Choose a window by clicking the window icon before recording."
+            return
+        }
+
+        if selectedWindowSelection == nil, appState.availableDisplays.isEmpty {
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
                 appState.availableDisplays = content.displays
@@ -622,22 +755,31 @@ struct ControlPanelView: View {
                 }
             } catch {
                 appState.recordingState = .idle
-                errorMessage = "Failed to access screen: \(error.localizedDescription)"
+                showScreenCaptureError(prefix: "Failed to access screen", error: error)
                 return
             }
         }
 
-        guard let display = appState.selectedDisplay ?? appState.availableDisplays.first else {
+        let display = appState.selectedDisplay ?? appState.availableDisplays.first
+        if selectedWindowSelection == nil, display == nil {
             appState.recordingState = .idle
             errorMessage = "No display found"
             return
         }
 
-        let cameraEnabled = appState.isCameraEnabled
+        let cameraEnabled = appState.isCameraEnabled && appState.recordingMode.allowsCameraOverlay
         var camera: CameraCapture?
         if cameraEnabled {
             if let existing = activeCamera {
                 camera = existing
+                if let session = existing.sessionBox.session {
+                    OverlayManager.shared.showCameraPiP(
+                        session: session,
+                        display: display,
+                        pipPosition: appState.pipPosition,
+                        constrainedTo: selectedWindowSelection?.windowFrame
+                    )
+                }
             } else {
                 let cam = CameraCapture(deviceID: appState.selectedCameraID)
                 do {
@@ -648,7 +790,8 @@ struct ControlPanelView: View {
                         OverlayManager.shared.showCameraPiP(
                             session: session,
                             display: display,
-                            pipPosition: appState.pipPosition
+                            pipPosition: appState.pipPosition,
+                            constrainedTo: selectedWindowSelection?.windowFrame
                         )
                     }
                 } catch {
@@ -669,6 +812,9 @@ struct ControlPanelView: View {
             self.meetingRecorder = recorder
 
             do {
+                guard let display else {
+                    throw CocoaError(.featureUnsupported)
+                }
                 nonisolated(unsafe) let captureDisplay = display
                 try await recorder.startRecording(
                     display: captureDisplay,
@@ -683,7 +829,7 @@ struct ControlPanelView: View {
                 if let cam = activeCamera { await cam.stopCapture() }
                 activeCamera = nil
                 meetingRecorder = nil
-                errorMessage = "Recording failed: \(error.localizedDescription)"
+                showScreenCaptureError(prefix: "Recording failed", error: error)
             }
         } else {
             // Regular screen recording path
@@ -705,9 +851,13 @@ struct ControlPanelView: View {
                     pipPosition: pipPosition,
                     existingCamera: camera,
                     cropRect: cropRect,
+                    contentFilter: selectedWindowSelection?.filter,
                     pipWindowNumber: pipWinNum,
                     annotationWindowNumber: annotationWinNum
                 )
+                if selectedWindowSelection != nil {
+                    nativeWindowSelection = nil
+                }
                 appState.recordingState = .recording
                 appState.recordingDuration = 0
                 startDurationTimer()
@@ -716,7 +866,10 @@ struct ControlPanelView: View {
                 OverlayManager.shared.hideCameraPiP()
                 if let cam = activeCamera { await cam.stopCapture() }
                 activeCamera = nil
-                errorMessage = "Recording failed: \(error.localizedDescription)"
+                if selectedWindowSelection != nil {
+                    nativeWindowSelection = nil
+                }
+                showScreenCaptureError(prefix: "Recording failed", error: error)
             }
         }
     }
@@ -778,6 +931,9 @@ struct ControlPanelView: View {
         appState.recordingState = .idle
         appState.selectedRegion = nil
         appState.isMeetingRecording = false
+        appState.isAnnotating = false
+        nativeWindowSelection = nil
+        OverlayManager.shared.hideAnnotationOverlay()
 
         // PiP stays visible if camera is enabled (session is still running)
         if !appState.isCameraEnabled || appState.recordingMode == .cameraOnly {
@@ -839,5 +995,301 @@ struct ControlPanelView: View {
     private func stopDurationTimer() {
         durationTimer?.invalidate()
         durationTimer = nil
+    }
+
+    private func currentVoomWindowIDs() -> [Int] {
+        var windowIDs = NSApp.windows.map(\.windowNumber)
+        if let pipWindowNumber = OverlayManager.shared.cameraPanelWindowNumber {
+            windowIDs.append(pipWindowNumber)
+        }
+        if let annotationWindowNumber = OverlayManager.shared.annotationWindowNumber {
+            windowIDs.append(annotationWindowNumber)
+        }
+        return windowIDs
+    }
+
+    private func clearNativeWindowSelection() {
+        guard nativeWindowSelection != nil else { return }
+        nativeWindowSelection = nil
+    }
+
+    private func moveCameraPiPIntoSelectedWindow(_ selection: NativeWindowSelection) {
+        guard appState.isCameraEnabled,
+              let session = activeCamera?.sessionBox.session else {
+            return
+        }
+
+        OverlayManager.shared.showCameraPiP(
+            session: session,
+            display: appState.selectedDisplay,
+            pipPosition: appState.pipPosition,
+            constrainedTo: selection.windowFrame
+        )
+    }
+
+    private func requestScreenCaptureAccessIfNeeded() -> Bool {
+        if CGPreflightScreenCaptureAccess() {
+            return true
+        }
+
+        if CGRequestScreenCaptureAccess() {
+            return true
+        }
+
+        showScreenCapturePermissionError()
+        return false
+    }
+
+    private func showWindowPickerError(_ error: Error) {
+        if isScreenCapturePermissionError(error) {
+            showScreenCapturePermissionError()
+        } else {
+            errorMessage = "Window picker failed: \(error.localizedDescription)"
+            errorRecoveryAction = nil
+        }
+    }
+
+    private func showScreenCaptureError(prefix: String, error: Error) {
+        if isScreenCapturePermissionError(error) {
+            showScreenCapturePermissionError()
+        } else {
+            errorMessage = "\(prefix): \(error.localizedDescription)"
+            errorRecoveryAction = nil
+        }
+    }
+
+    private func showScreenCapturePermissionError() {
+        errorMessage = """
+        Voom Debug needs Screen & System Audio Recording permission to list and record windows. Enable it in System Settings, then quit and reopen Voom Debug if macOS still reports it as denied.
+        """
+        errorRecoveryAction = .screenCaptureSettings
+    }
+
+    private func clearRecordingError() {
+        errorMessage = nil
+        errorRecoveryAction = nil
+    }
+
+    private func isScreenCapturePermissionError(_ error: Error) -> Bool {
+        let description = error.localizedDescription.lowercased()
+        return description.contains("tcc")
+            || description.contains("declined")
+            || description.contains("not authorized")
+            || description.contains("permission")
+    }
+
+    private func openScreenCaptureSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+}
+
+private enum RecordingErrorRecoveryAction {
+    case screenCaptureSettings
+}
+
+private struct NativeWindowSelection: @unchecked Sendable {
+    let filter: SCContentFilter
+    let windowFrame: CGRect?
+}
+
+private enum NativeWindowPickerError: LocalizedError {
+    case controlCenterTerminated
+
+    var errorDescription: String? {
+        switch self {
+        case .controlCenterTerminated:
+            "macOS Control Center crashed while presenting the native window picker."
+        }
+    }
+}
+
+private extension RecordingMode {
+    var allowsCameraOverlay: Bool {
+        self != .cameraOnly
+    }
+
+    var needsDisplayPicker: Bool {
+        self == .fullScreen || self == .region
+    }
+}
+
+@MainActor
+private final class NativeWindowPicker: NSObject, SCContentSharingPickerObserver {
+    static let shared = NativeWindowPicker()
+
+    private var continuation: CheckedContinuation<NativeWindowSelection?, Error>?
+    private var pickerStream: SCStream?
+
+    func pickWindow(excludedWindowIDs: [Int]) async throws -> NativeWindowSelection? {
+        guard continuation == nil else {
+            windowPickerLogger.error("Ignoring picker request because another picker continuation is active")
+            throw CocoaError(.userCancelled)
+        }
+
+        windowPickerLogger.info("Starting native picker request; excludedWindowCount=\(excludedWindowIDs.count, privacy: .public)")
+        let stream = try await makePickerStream(excludedWindowIDs: excludedWindowIDs)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                self.continuation = continuation
+                self.pickerStream = stream
+
+                var configuration = SCContentSharingPickerConfiguration()
+                configuration.allowedPickerModes = .singleWindow
+                configuration.excludedWindowIDs = excludedWindowIDs
+                configuration.excludedBundleIDs = Bundle.main.bundleIdentifier.map { [$0] } ?? []
+                configuration.allowsChangingSelectedContent = true
+
+                let picker = SCContentSharingPicker.shared
+                picker.setConfiguration(configuration, for: stream)
+                picker.maximumStreamCount = nil
+                picker.isActive = true
+                picker.add(self)
+                windowPickerLogger.info("Native picker configured; isActive=\(picker.isActive, privacy: .public)")
+                NSApp.activate(ignoringOtherApps: true)
+                Task { @MainActor in
+                    await Task.yield()
+                    guard self.continuation != nil else { return }
+                    windowPickerLogger.info("Calling SCContentSharingPicker.present(for:)")
+                    picker.present(for: stream)
+                    windowPickerLogger.info("SCContentSharingPicker.present(for:) returned")
+                    await self.failIfControlCenterTerminated()
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                windowPickerLogger.info("Native picker task cancelled")
+                NativeWindowPicker.shared.finish(.success(nil))
+            }
+        }
+    }
+
+    private func makePickerStream(excludedWindowIDs: [Int]) async throws -> SCStream {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first else {
+            throw CocoaError(.featureUnsupported)
+        }
+
+        let voomApp = Bundle.main.bundleIdentifier.flatMap { bundleID in
+            content.applications.first { $0.bundleIdentifier == bundleID }
+        }
+        let excludedWindows = content.windows.filter { window in
+            excludedWindowIDs.contains(Int(window.windowID))
+        }
+
+        let filter: SCContentFilter
+        if let voomApp {
+            filter = SCContentFilter(
+                display: display,
+                excludingApplications: [voomApp],
+                exceptingWindows: []
+            )
+        } else {
+            filter = SCContentFilter(
+                display: display,
+                excludingWindows: excludedWindows
+            )
+        }
+
+        let configuration = SCStreamConfiguration()
+        configuration.width = max(2, display.width)
+        configuration.height = max(2, display.height)
+        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+
+        return SCStream(filter: filter, configuration: configuration, delegate: nil)
+    }
+
+    nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker, didCancelFor stream: SCStream?) {
+        windowPickerLogger.info("Native picker cancel callback; hasStream=\((stream != nil), privacy: .public)")
+        Task { @MainActor in
+            finish(.success(nil))
+        }
+    }
+
+    nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
+        windowPickerLogger.info("Native picker update callback; hasStream=\((stream != nil), privacy: .public)")
+        Task { @MainActor in
+            let windowFrame = await appKitWindowFrame(for: filter)
+            windowPickerLogger.info("Native picker windowFrame=\(String(describing: windowFrame), privacy: .public)")
+            finish(.success(NativeWindowSelection(filter: filter, windowFrame: windowFrame)))
+        }
+    }
+
+    nonisolated func contentSharingPickerStartDidFailWithError(_ error: Error) {
+        windowPickerLogger.error("Native picker start failure callback: \(error.localizedDescription, privacy: .public)")
+        Task { @MainActor in
+            finish(.failure(error))
+        }
+    }
+
+    private func failIfControlCenterTerminated() async {
+        try? await Task.sleep(for: .milliseconds(500))
+        guard continuation != nil else { return }
+
+        let controlCenterApps = NSRunningApplication.runningApplications(
+            withBundleIdentifier: "com.apple.controlcenter"
+        )
+        if controlCenterApps.isEmpty {
+            windowPickerLogger.error("Control Center terminated after native picker presentation")
+            finish(.failure(NativeWindowPickerError.controlCenterTerminated))
+        }
+    }
+
+    private func appKitWindowFrame(for filter: SCContentFilter) async -> CGRect? {
+        let contentInfo = SCShareableContent.info(for: filter)
+        let contentRect = contentInfo.contentRect
+        guard contentRect.width > 0, contentRect.height > 0 else { return nil }
+
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+              let display = display(containing: contentRect, in: content.displays),
+              let screen = screen(for: display) else {
+            return nil
+        }
+
+        let relativeX = contentRect.minX - display.frame.minX
+        let relativeYFromTop = contentRect.minY - display.frame.minY
+        return CGRect(
+            x: screen.frame.minX + relativeX,
+            y: screen.frame.maxY - relativeYFromTop - contentRect.height,
+            width: contentRect.width,
+            height: contentRect.height
+        )
+    }
+
+    private func display(containing rect: CGRect, in displays: [SCDisplay]) -> SCDisplay? {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        return displays.first { $0.frame.contains(center) }
+            ?? displays.first { $0.frame.intersects(rect) }
+            ?? displays.first
+    }
+
+    private func screen(for display: SCDisplay) -> NSScreen? {
+        NSScreen.screens.first {
+            $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID == CGDirectDisplayID(display.displayID)
+        }
+    }
+
+    private func finish(_ result: Result<NativeWindowSelection?, Error>) {
+        guard let continuation else { return }
+        self.continuation = nil
+
+        let picker = SCContentSharingPicker.shared
+        picker.remove(self)
+        if let pickerStream {
+            picker.setConfiguration(nil, for: pickerStream)
+        }
+        picker.maximumStreamCount = nil
+        picker.isActive = false
+        pickerStream = nil
+        windowPickerLogger.info("Native picker cleaned up")
+
+        switch result {
+        case .success(let filter):
+            continuation.resume(returning: filter)
+        case .failure(let error):
+            continuation.resume(throwing: error)
+        }
     }
 }
