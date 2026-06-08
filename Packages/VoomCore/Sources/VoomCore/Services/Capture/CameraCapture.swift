@@ -61,10 +61,7 @@ public actor CameraCapture {
         // Configure for 720p at 60fps — find the best matching format
         try camera.lockForConfiguration()
         if let match = Self.bestFormat(for: camera, targetWidth: 1280, targetHeight: 720, targetFPS: 60) {
-            camera.activeFormat = match.format
-            let duration = CMTime(value: 1, timescale: Int32(match.fps))
-            camera.activeVideoMinFrameDuration = duration
-            camera.activeVideoMaxFrameDuration = duration
+            camera.activeFormat = match
         }
         camera.unlockForConfiguration()
 
@@ -102,8 +99,8 @@ public actor CameraCapture {
         targetWidth: Int,
         targetHeight: Int,
         targetFPS: Double
-    ) -> (format: AVCaptureDevice.Format, fps: Double)? {
-        var bestExact: (format: AVCaptureDevice.Format, fps: Double, pixels: Int)?
+    ) -> AVCaptureDevice.Format? {
+        var bestExact: (format: AVCaptureDevice.Format, pixels: Int)?
         var bestFallback: (format: AVCaptureDevice.Format, fps: Double)?
 
         for format in device.formats {
@@ -112,9 +109,9 @@ public actor CameraCapture {
 
             for range in format.videoSupportedFrameRateRanges {
                 if Int(dims.width) >= targetWidth && Int(dims.height) >= targetHeight
-                    && range.maxFrameRate >= targetFPS {
+                    && range.minFrameRate <= targetFPS && range.maxFrameRate >= targetFPS {
                     if bestExact == nil || pixels < bestExact!.pixels {
-                        bestExact = (format, targetFPS, pixels)
+                        bestExact = (format, pixels)
                     }
                 }
                 if bestFallback == nil || range.maxFrameRate > bestFallback!.fps {
@@ -124,9 +121,12 @@ public actor CameraCapture {
         }
 
         if let exact = bestExact {
-            return (exact.format, exact.fps)
+            return exact.format
         }
-        return bestFallback
+        if let fallback = bestFallback {
+            return fallback.format
+        }
+        return nil
     }
 
     /// No-op — mic now uses AVAudioEngine (separate from camera AVCaptureSession).
